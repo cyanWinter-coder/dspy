@@ -15,6 +15,7 @@ from typing import Any, Literal, TypeVar, cast
 import tqdm
 
 from dspy.dsp.utils.settings import settings, thread_local_overrides
+from dspy.utils.attempt_guard import AttemptGuard
 from dspy.utils.callback_context import _bind_active_call_id
 
 T = TypeVar("T")
@@ -135,6 +136,9 @@ class ParallelExecutor:
         start_time_map: dict[int, float] = {}
         start_time_lock = threading.Lock()
         resubmitted: set[Future[_WorkerResult[R]]] = set()
+        # One generation guard per item: resubmission mints a new generation,
+        # and late outcomes from superseded attempts are rejected at settlement.
+        item_guards: dict[int, AttemptGuard[R]] = {}
 
         # This is the worker function each thread will run.
         def worker(
@@ -189,13 +193,15 @@ class ParallelExecutor:
             with interrupt_manager():
                 parent_overrides = thread_local_overrides.get().copy()
 
-                futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, T]] = {}
+                futures_map: dict[Future[_WorkerResult[R]], tuple[int, int, T, int]] = {}
                 futures_set: set[Future[_WorkerResult[R]]] = set()
                 submission_counter = 0
 
                 for idx, item in enumerate(data):
+                    guard = item_guards.setdefault(idx, AttemptGuard(name=f"parallel-item-{idx}"))
+                    generation = guard.begin_attempt()
                     f = executor.submit(worker, parent_overrides, submission_counter, idx, item)
-                    futures_map[f] = (submission_counter, idx, item)
+                    futures_map[f] = (submission_counter, idx, item, generation)
                     futures_set.add(f)
                     submission_counter += 1
 
@@ -218,14 +224,41 @@ class ParallelExecutor:
                         try:
                             index, outcome = f.result()
                         except Exception:
-                            pass
-                        else:
-                            if outcome != job_cancelled and results[index] is _UNSET:
-                                # Restore R after excluding the cancellation marker; ty otherwise
-                                # infers a narrower R incompatible with the invariant results list.
-                                self._process_outcome(results, index, cast(R | Exception | None, outcome))
+                            continue
+                        if outcome != job_cancelled:
+                            _sid, _index, _item, generation = futures_map[f]
+                            guard = item_guards[index]
+                            outcome = cast(R | Exception | None, outcome)
+                            if isinstance(outcome, Exception):
+                                # The guard's unique terminal CAS rejects failures from
+                                # superseded generations (e.g. the original straggler
+                                # after its resubmission was minted) and duplicates.
+                                if guard.fail(generation, outcome):
+                                    self._process_outcome(results, index, outcome)
+                                else:
+                                    logger.debug(
+                                        "Dropping late exception for item %s (generation %s, current %s): %s",
+                                        index,
+                                        generation,
+                                        guard.generation,
+                                        outcome,
+                                    )
+                            elif guard.accept_result(generation, outcome):
+                                # Only the generation that owns the item's unique
+                                # terminal state may write the slot; a late result
+                                # from an old attempt after timeout/cancellation is
+                                # rejected and can never overwrite the settled prediction.
+                                self._process_outcome(results, index, outcome)
+                            else:
+                                logger.debug(
+                                    "Dropping late result for item %s (generation %s, current %s, state %s)",
+                                    index,
+                                    generation,
+                                    guard.generation,
+                                    guard.state.value,
+                                )
 
-                            self._report_progress(pbar, results, len(data))
+                        self._report_progress(pbar, results, len(data))
 
                     if all_done():
                         break
@@ -235,11 +268,15 @@ class ParallelExecutor:
                         now = time.time()
                         for f in list(not_done):
                             if f not in resubmitted:
-                                sid, idx, item = futures_map[f]
+                                sid, idx, item, _generation = futures_map[f]
                                 with start_time_lock:
                                     st = start_time_map.get(sid, None)
                                 if st and (now - st) >= self.timeout:
                                     resubmitted.add(f)
+                                    # The resubmission is a new attempt generation: the
+                                    # timed-out attempt is superseded and its eventual
+                                    # result is rejected as late by the item's guard.
+                                    new_generation = item_guards[idx].begin_attempt()
                                     try:
                                         nf = executor.submit(
                                             worker,
@@ -259,7 +296,7 @@ class ParallelExecutor:
                                     # resubmitted so we honor "at most once per item"
                                     # even if it later becomes a straggler too.
                                     resubmitted.add(nf)
-                                    futures_map[nf] = (submission_counter, idx, item)
+                                    futures_map[nf] = (submission_counter, idx, item, new_generation)
                                     futures_set.add(nf)
                                     submission_counter += 1
 

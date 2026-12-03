@@ -35,6 +35,23 @@ from dspy.utils.exceptions import (
     LMUnsupportedModelError,
     is_retryable_lm_error,
 )
+from dspy.utils.attempt_guard import (
+    AttemptCancelledError,
+    AttemptGuard,
+    AttemptState,
+    AttemptTimeoutError,
+    ErrorClass,
+    LateAttemptError,
+    LateSubmission,
+    arun_with_attempts,
+    aretry_call,
+    classify_attempt_error,
+    classify_error,
+    is_classifiable_error,
+    is_retryable_attempt_error,
+    retry_call,
+    run_with_attempts,
+)
 from dspy.utils.logging_utils import configure_dspy_loggers, disable_logging, enable_logging
 from dspy.utils.asyncify import asyncify
 from dspy.utils.syncify import syncify

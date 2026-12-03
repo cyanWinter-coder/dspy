@@ -5,6 +5,23 @@ import requests
 from dspy.streaming.messages import StatusMessage, StatusMessageProvider
 from dspy.utils import exceptions
 from dspy.utils.annotation import experimental
+from dspy.utils.attempt_guard import (
+    AttemptCancelledError,
+    AttemptGuard,
+    AttemptState,
+    AttemptTimeoutError,
+    ErrorClass,
+    LateAttemptError,
+    LateSubmission,
+    aretry_call,
+    arun_with_attempts,
+    classify_attempt_error,
+    classify_error,
+    is_classifiable_error,
+    is_retryable_attempt_error,
+    retry_call,
+    run_with_attempts,
+)
 from dspy.utils.callback import BaseCallback, with_callbacks
 from dspy.utils.dummies import DummyLM, DummyVectorizer, dummy_rm
 from dspy.utils.inspect_history import pretty_print_history
@@ -35,4 +52,19 @@ __all__ = [
     "StatusMessage",
     "StatusMessageProvider",
     "pretty_print_history",
+    "AttemptGuard",
+    "AttemptState",
+    "AttemptCancelledError",
+    "AttemptTimeoutError",
+    "LateAttemptError",
+    "LateSubmission",
+    "ErrorClass",
+    "classify_attempt_error",
+    "classify_error",
+    "is_retryable_attempt_error",
+    "is_classifiable_error",
+    "run_with_attempts",
+    "arun_with_attempts",
+    "retry_call",
+    "aretry_call",
 ]

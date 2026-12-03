@@ -8,6 +8,7 @@ from dspy.predict.predict import Predict
 from dspy.predict.react import ReAct, Tool
 from dspy.predict.react_v2 import ReActV2
 from dspy.predict.refine import Refine
+from dspy.predict.retry import Retry
 from dspy.predict.rlm import RLM
 
 __all__ = [
@@ -20,6 +21,7 @@ __all__ = [
     "ReAct",
     "ReActV2",
     "Refine",
+    "Retry",
     "RLM",
     "Tool",
     "Parallel",
