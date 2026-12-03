@@ -42,10 +42,21 @@ class ParallelExecutor:
         compare_results: bool = False,
         timeout: float = 120,
         straggler_limit: int = 3,
+        isolate_failures: bool = False,
     ) -> None:
         """
         Propagates DSPy settings and callback ancestry into each task while isolating task-local changes,
         irrespective of whether num_threads == 1 or > 1. Handles also straggler timeouts.
+
+        Tasks are isolated from one another: a single task's exception or cancellation never discards a
+        sibling's result. Every task outcome lands at its input index, so the returned list always follows
+        input order.
+
+        By default, reaching the ``max_errors`` budget (or an interrupt) halts the whole run, matching the
+        historical evaluate/batch contract. With ``isolate_failures=True`` the error budget never stops
+        another task: every item runs to completion (or its own straggler cancellation), failures are
+        reported through ``failed_indices``/``exceptions_map`` and a ``None`` slot, and no aggregate
+        exception is raised. This is the mode for fanning out independent model calls.
         """
         self.num_threads = num_threads or settings.num_threads
         self.max_errors = settings.max_errors if max_errors is None else max_errors
@@ -54,7 +65,11 @@ class ParallelExecutor:
         self.compare_results = compare_results
         self.timeout = timeout
         self.straggler_limit = straggler_limit
+        self.isolate_failures = isolate_failures
 
+        # Whole-run stop signal: set by an interrupt (SIGINT) or, when failures are
+        # not isolated, by exhausting the error budget. Individual task failures do
+        # not set this in isolate_failures mode, so one failure can never cancel siblings.
         self.error_count = 0
         self.error_lock = threading.Lock()
         self.cancel_jobs = threading.Event()
@@ -83,7 +98,11 @@ class ParallelExecutor:
             except Exception as e:
                 with self.error_lock:
                     self.error_count += 1
-                    if self.error_count >= self.max_errors:
+                    if not self.isolate_failures and self.error_count >= self.max_errors:
+                        # The error budget is a run-wide circuit breaker, not per-task
+                        # cancellation. Tasks that already finished keep their results.
+                        # In isolate_failures mode a failure never trips it: each item
+                        # reports its own error and the siblings keep running.
                         self.cancel_jobs.set()
                 if self.provide_traceback:
                     logger.error(f"Error for {item}: {e}\n{traceback.format_exc()}")
@@ -136,12 +155,20 @@ class ParallelExecutor:
         start_time_lock = threading.Lock()
         resubmitted: set[Future[_WorkerResult[R]]] = set()
 
+        # Per-item cancellation. Each index has its own event so a task that gives up
+        # (e.g. its straggler duplicate already finished) never affects another index.
+        cancelled: set[int] = set()
+        cancelled_lock = threading.Lock()
+
         # This is the worker function each thread will run.
         def worker(
             parent_overrides: dict[str, Any], submission_id: int, index: int, item: T
         ) -> _WorkerResult[R]:
             if self.cancel_jobs.is_set():
                 return index, job_cancelled
+            with cancelled_lock:
+                if index in cancelled:
+                    return index, job_cancelled
             # Record actual start time
             with start_time_lock:
                 start_time_map[submission_id] = time.time()
@@ -218,12 +245,22 @@ class ParallelExecutor:
                         try:
                             index, outcome = f.result()
                         except Exception:
+                            # A worker-level failure (e.g. interpreter teardown) is
+                            # isolated to this future; other futures keep running.
                             pass
                         else:
-                            if outcome != job_cancelled and results[index] is _UNSET:
-                                # Restore R after excluding the cancellation marker; ty otherwise
-                                # infers a narrower R incompatible with the invariant results list.
-                                self._process_outcome(results, index, cast(R | Exception | None, outcome))
+                            if outcome == job_cancelled:
+                                continue
+                            if results[index] is not _UNSET:
+                                # A straggler duplicate finished after the index was
+                                # already filled. Retire the duplicate quietly.
+                                with cancelled_lock:
+                                    cancelled.add(index)
+                                continue
+
+                            # Restore R after excluding the cancellation marker; ty otherwise
+                            # infers a narrower R incompatible with the invariant results list.
+                            self._process_outcome(results, index, cast(R | Exception | None, outcome))
 
                             self._report_progress(pbar, results, len(data))
 
@@ -240,6 +277,11 @@ class ParallelExecutor:
                                     st = start_time_map.get(sid, None)
                                 if st and (now - st) >= self.timeout:
                                     resubmitted.add(f)
+                                    with cancelled_lock:
+                                        already_cancelled = idx in cancelled
+                                    if already_cancelled or results[idx] is not _UNSET:
+                                        # The index already has a winner; no duplicate is needed.
+                                        continue
                                     try:
                                         nf = executor.submit(
                                             worker,

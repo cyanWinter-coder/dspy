@@ -1,5 +1,7 @@
 import threading
 
+import pytest
+
 import dspy
 from dspy.utils.callback import ACTIVE_CALL_ID, BaseCallback
 from dspy.utils.dummies import DummyLM
@@ -259,3 +261,104 @@ def test_batch_timeout_and_straggler_limit_params():
     results = module.batch(examples, timeout=0, straggler_limit=5)
 
     assert results == [2, 4, 6]
+
+
+def test_parallel_isolate_failures_keeps_sibling_predictions():
+    """A failing pair reports its own error without cancelling or losing other pairs."""
+    lm = DummyLM([{"output": "one"}, {"output": "two"}, {"output": "three"}])
+    dspy.configure(lm=lm)
+
+    class Good(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.predictor = dspy.Predict("input -> output")
+
+        def forward(self, input):
+            return self.predictor(input=input)
+
+    class Bad(dspy.Module):
+        def forward(self, input):
+            raise ValueError("module exploded")
+
+    parallel = dspy.Parallel(
+        num_threads=3, isolate_failures=True, return_failed_examples=True, disable_progress_bar=True
+    )
+    pairs = [(Good(), {"input": 0}), (Bad(), {"input": 1}), (Good(), {"input": 2})]
+    results, failed_examples, exceptions = parallel.forward(pairs)
+
+    assert results[0] is not None and results[2] is not None
+    assert results[1] is None
+    assert len(failed_examples) == 1
+    assert failed_examples[0] == {"input": 1}
+    assert len(exceptions) == 1 and isinstance(exceptions[0], ValueError)
+
+
+def test_parallel_isolate_failures_callback_error_does_not_lose_results():
+    """A callback that raises is isolated; every prediction still completes in order."""
+
+    class ExplodingCallback(BaseCallback):
+        def on_module_start(self, call_id, instance, inputs):
+            raise RuntimeError("callback boom")
+
+    # Dict-keyed answers are selected from the prompt content, so concurrent threads
+    # do not race over a single shared answer iterator.
+    lm = DummyLM({"<input>\n0\n</input>": {"output": "0"}, "<input>\n1\n</input>": {"output": "1"},
+                  "<input>\n2\n</input>": {"output": "2"}})
+    dspy.configure(lm=lm, callbacks=[ExplodingCallback()])
+
+    predictor = dspy.Predict("input -> output")
+    parallel = dspy.Parallel(num_threads=3, isolate_failures=True, disable_progress_bar=True)
+    results = parallel([(predictor, {"input": i}) for i in range(3)])
+
+    assert len(results) == 3
+    assert all(result is not None for result in results)
+    assert [result.output for result in results] == ["0", "1", "2"]
+
+
+def test_parallel_default_mode_still_halts_on_error_budget():
+    """Without isolate_failures, max_errors=1 retains the aggregate cancellation behavior."""
+
+    class Bad(dspy.Module):
+        def forward(self, input):
+            raise ValueError("boom")
+
+    parallel = dspy.Parallel(num_threads=2, max_errors=1, disable_progress_bar=True)
+    with pytest.raises(Exception, match=r"Execution cancelled due to errors or interruption."):
+        parallel([(Bad(), {"input": i}) for i in range(3)])
+
+
+def test_parallel_isolate_failures_reports_invalid_pair_without_losing_siblings():
+    """An invalid pair (fails the normal input-type validation) is isolated to its own slot."""
+
+    class Good(dspy.Module):
+        def forward(self, value: int) -> int:
+            return value + 1
+
+    parallel = dspy.Parallel(
+        num_threads=2, isolate_failures=True, return_failed_examples=True, disable_progress_bar=True
+    )
+    # An int is not a supported example type; the other pair still succeeds.
+    results, failed_examples, exceptions = parallel.forward([(Good(), {"value": 1}), (Good(), 123)])
+
+    assert results[0] == 2
+    assert results[1] is None
+    assert len(failed_examples) == 1
+    assert isinstance(exceptions[0], ValueError)
+    assert "Invalid example type" in str(exceptions[0])
+
+
+def test_parallel_single_call_path_unchanged():
+    """A single (module, example) pair returns its bare result, not a list, with no callbacks set."""
+    dspy.configure(lm=DummyLM([{"output": "only"}]), callbacks=[])
+
+    class One(dspy.Module):
+        def __init__(self):
+            super().__init__()
+            self.predictor = dspy.Predict("input -> output")
+
+        def forward(self, input):
+            return self.predictor(input=input)
+
+    parallel = dspy.Parallel(num_threads=1, disable_progress_bar=True)
+    result = parallel([(One(), {"input": "x"})])
+    assert len(result) == 1 and result[0].output == "only"

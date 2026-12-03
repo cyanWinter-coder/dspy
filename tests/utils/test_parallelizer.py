@@ -252,3 +252,84 @@ def test_none_returning_tasks_are_counted_as_complete(num_threads):
 
     assert results == [None] * len(data)
     assert update_progress.call_args == mock.call(mock.ANY, len(data), len(data))
+
+
+@pytest.mark.parametrize("num_threads", [1, 4])
+def test_isolate_failures_keeps_sibling_results_after_one_error(num_threads):
+    """One task's exception must not cancel or discard the results of its siblings."""
+
+    def task(item):
+        if item == 0:
+            raise ValueError("first item fails")
+        # A small delay keeps the later items in flight when item 0 fails fast.
+        time.sleep(0.02)
+        return f"ok-{item}"
+
+    executor = ParallelExecutor(num_threads=num_threads, max_errors=1, isolate_failures=True, disable_progress_bar=True)
+    results = executor.execute(task, [0, 1, 2, 3])
+
+    assert results == [None, "ok-1", "ok-2", "ok-3"]
+    assert executor.failed_indices == [0]
+    assert isinstance(executor.exceptions_map[0], ValueError)
+
+
+def test_isolate_failures_never_raises_aggregate_cancellation():
+    """With isolation, exhausting max_errors does not halt the run or raise."""
+
+    def task(item):
+        if item % 2 == 0:
+            raise RuntimeError(f"fail-{item}")
+        return item
+
+    executor = ParallelExecutor(num_threads=4, max_errors=1, isolate_failures=True, disable_progress_bar=True)
+    results = executor.execute(task, list(range(6)))
+
+    assert results == [None, 1, None, 3, None, 5]
+    assert sorted(executor.failed_indices) == [0, 2, 4]
+    assert not executor.cancel_jobs.is_set()
+    assert all(isinstance(executor.exceptions_map[i], RuntimeError) for i in (0, 2, 4))
+
+
+def test_isolate_failures_preserves_input_order_under_jitter():
+    def task(item):
+        time.sleep(0.02 * (4 - item))  # later indices finish first
+        return item * 10
+
+    executor = ParallelExecutor(num_threads=5, isolate_failures=True, disable_progress_bar=True)
+    assert executor.execute(task, list(range(5))) == [0, 10, 20, 30, 40]
+
+
+def test_default_mode_still_cancels_when_error_budget_exhausted():
+    """isolate_failures defaults to False, preserving the historical halt-on-budget behavior."""
+
+    def task(item):
+        if item == 0:
+            raise ValueError("boom")
+        return item
+
+    executor = ParallelExecutor(num_threads=2, max_errors=1, disable_progress_bar=True)
+    with pytest.raises(Exception, match=r"Execution cancelled due to errors or interruption."):
+        executor.execute(task, list(range(3)))
+    assert executor.cancel_jobs.is_set()
+
+
+def test_isolate_failures_straggler_resubmission_returns_one_ordered_result():
+    """A slow task that gets resubmitted still resolves to a single slot at its input index."""
+    calls = collections.Counter()
+    lock = threading.Lock()
+
+    def task(item):
+        with lock:
+            calls[item] += 1
+        if item == 0:
+            time.sleep(1.3)
+        else:
+            time.sleep(0.01)
+        return item
+
+    executor = ParallelExecutor(
+        num_threads=3, timeout=0.2, straggler_limit=3, isolate_failures=True, disable_progress_bar=True
+    )
+    assert executor.execute(task, [0, 1, 2]) == [0, 1, 2]
+    assert calls[0] <= 2
+    assert executor.failed_indices == []

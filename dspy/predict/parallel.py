@@ -17,6 +17,7 @@ class Parallel:
         disable_progress_bar: bool = False,
         timeout: int = 120,
         straggler_limit: int = 3,
+        isolate_failures: bool = False,
     ):
         """
         A utility class for parallel, multi-threaded execution of (module, example) pairs.
@@ -30,6 +31,11 @@ class Parallel:
             return_failed_examples (bool): Whether to return failed examples. Defaults to False.
             provide_traceback (Optional[bool]): Whether to provide traceback. Defaults to None.
             disable_progress_bar (bool): Whether to disable progress bar. Defaults to False.
+            isolate_failures (bool): When True, each (module, example) pair is independent: one
+                pair's exception or straggler cancellation never discards another pair's result.
+                Failures are reported as a None slot (and via return_failed_examples) instead of
+                tripping the shared max_errors circuit breaker. Defaults to False to preserve the
+                historical halt-on-budget behavior.
 
         Example:
             ```python
@@ -67,6 +73,7 @@ class Parallel:
         self.disable_progress_bar = disable_progress_bar
         self.timeout = timeout
         self.straggler_limit = straggler_limit
+        self.isolate_failures = isolate_failures
 
         self.error_count = 0
         self.error_lock = threading.Lock()
@@ -84,6 +91,7 @@ class Parallel:
             disable_progress_bar=self.disable_progress_bar,
             timeout=self.timeout,
             straggler_limit=self.straggler_limit,
+            isolate_failures=self.isolate_failures,
         )
 
         def process_pair(pair):
